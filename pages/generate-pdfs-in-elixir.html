@@ -1,12 +1,23 @@
 <!DOCTYPE html>
 <html lang="en">
   <head>
-    <title>cmdarek.com - Generate PDFs in Elixir</title>
+    <title>Generate PDFs in Elixir | cmdarek</title>
 
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="Description" lang="en" content="Generate PDFs in Elixir" />
-    <meta name="keywords" content="Elixir, PDF, Generate" />
+    <meta name="description" content="Generate PDFs in Elixir with WeasyPrint instead of wkhtmltopdf, and how to call it from an Elixir application." />
+    <link rel="canonical" href="https://cmdarek.com/pages/generate-pdfs-in-elixir.html" />
+    <meta property="og:type" content="article" />
+    <meta property="og:site_name" content="cmdarek" />
+    <meta property="og:title" content="Generate PDFs in Elixir" />
+    <meta property="og:description" content="Generate PDFs in Elixir with WeasyPrint instead of wkhtmltopdf, and how to call it from an Elixir application." />
+    <meta property="og:url" content="https://cmdarek.com/pages/generate-pdfs-in-elixir.html" />
+    <meta property="article:published_time" content="2021-09-06" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:site" content="@el_pikel" />
+    <script type="application/ld+json">
+    {"@context": "https://schema.org", "@type": "BlogPosting", "headline": "Generate PDFs in Elixir", "description": "Generate PDFs in Elixir with WeasyPrint instead of wkhtmltopdf, and how to call it from an Elixir application.", "datePublished": "2021-09-06", "dateModified": "2021-09-06", "author": {"@type": "Person", "name": "Arkadiusz Plichta", "url": "https://github.com/elpikel"}, "mainEntityOfPage": "https://cmdarek.com/pages/generate-pdfs-in-elixir.html"}
+    </script>
     <meta
       name="author"
       content="Arkadiusz Plichta https://github.com/elpikel"
@@ -25,7 +36,7 @@
     <link rel="stylesheet" href="../styles/hybrid.css" />
     <link rel="apple-touch-icon" href="../images/logo.svg" />
     <link rel="shortcut icon" href="../images/logo.svg" />
-    <link rel="icon" href="images/logo.svg" />
+    <link rel="icon" href="../images/logo.svg" />
     <link rel="stylesheet" href="../styles/general.css" />
 
     <script src="../js/highlight.pack.js"></script>
@@ -39,7 +50,7 @@
       <div class="header">
         <a href="../index.html">
           <img src="../images/logo.svg" alt="logo" />
-          <h1>cmdarek</h1>
+          <span class="site-name">cmdarek</span>
         </a>
         <div>
           <a
@@ -57,7 +68,7 @@
       <div class="content">
         <div class="main">
           <span>06-09-2021</span>
-          <h2>Generate PDFs in Elixir</h2>
+          <h1 class="post-title">Generate PDFs in Elixir</h1>
 
           <p>
             When you serch for pdf generator for Elixir you most likely are

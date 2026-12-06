@@ -265,10 +265,20 @@ Wide styles
     width: 60px;
 }
 
-.header h1 {
+.header h1, .site-name {
     position: relative;
     top: 12px;
     left: 10px;
+}
+
+.site-name {
+    display: block;
+    margin: 0 0 .5em;
+    font-family: 'Bungee Outline', cursive;
+    font-size: 2.25em;
+    font-weight: 500;
+    line-height: 1.1;
+    color: #b62828;
 }
 
 .header a, a:hover, a:focus, a:active {
@@ -318,4 +328,12 @@ li a, a:hover, a:focus, a:active {
     padding-top: 0.4em;
     color: gray;
     text-align: center;
+}
+
+h1.post-title {
+    font-family: inherit;
+    font-size: 1.75em;
+    color: #b62828;
+    padding-top: 0.5em;
+    margin-bottom: 1.5em;
 }
