@@ -1,0 +1,690 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <title>cmdarek.com - Data ingestion in Elixir</title>
+
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="Description"
+      lang="en"
+      content="Building a fast, idempotent data ingestion pipeline in Elixir with Ecto, insert_all upserts, cursor streaming, Oban, and materialized views."
+    />
+    <meta
+      name="keywords"
+      content="Elixir, Ecto, Postgres, Oban, insert_all, upsert, materialized view, data ingestion"
+    />
+    <meta
+      name="author"
+      content="Arkadiusz Plichta https://github.com/elpikel"
+    />
+    <meta name="robots" content="index, follow" />
+
+    <link rel="preconnect" href="https://fonts.gstatic.com" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bungee+Outline&family=Roboto+Mono:wght@500&family=Roboto:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+    <link
+      rel="stylesheet"
+      href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/4.7.0/css/font-awesome.min.css"
+    />
+    <link rel="stylesheet" href="../styles/hybrid.css" />
+    <link rel="apple-touch-icon" href="../images/logo.svg" />
+    <link rel="shortcut icon" href="../images/logo.svg" />
+    <link rel="icon" href="images/logo.svg" />
+    <link rel="stylesheet" href="../styles/general.css" />
+
+    <script src="../js/highlight.pack.js"></script>
+    <script>
+      hljs.initHighlightingOnLoad();
+    </script>
+  </head>
+
+  <body>
+    <div class="container">
+      <div class="header">
+        <a href="../index.html">
+          <img src="../images/logo.svg" alt="logo" />
+          <h1>cmdarek</h1>
+        </a>
+        <div>
+          <a
+            target="_blank"
+            href="https://twitter.com/el_pikel"
+            class="fa fa-twitter"
+          ></a>
+          <a
+            target="_blank"
+            href="https://github.com/elpikel"
+            class="fa fa-github"
+          ></a>
+        </div>
+      </div>
+      <div class="content">
+        <div class="main">
+          <span>24-07-2026</span>
+          <h2>Data ingestion in Elixir</h2>
+
+          <p>
+            Analytics is often computed outside the system that serves it. A data
+            science team runs its models and pipelines on separate infrastructure,
+            and the numbers they produce - scores, rankings, aggregates - live
+            there, not in the database that backs the user-facing application. What
+            that application gets is the output: on a schedule it is copied into a
+            Postgres database, where it lands in a set of tables that the sync
+            process writes and the application only reads.
+          </p>
+          <p>
+            Those tables are the boundary between the two sides. The data science
+            team owns everything upstream of them; the application owns everything
+            downstream. The downstream side does not control their schema, their
+            timing, or their contents - they are a synchronization point, replaced
+            whenever the upstream pipeline finishes a run. The work starts there:
+            take what lands in those tables, turn it into the tables the
+            application needs, keep them in step with each refresh, and make the
+            reads fast enough to serve on every request.
+          </p>
+          <p>
+            It is worth saying why we do not just read those tables directly. The
+            sync replaces them on every run, so we cannot add our own indexes,
+            constraints, or columns, and a query that fires mid-sync sees half the
+            data. Their shape follows the source, not our app - wide, keyed
+            differently, full of columns we do not use. So we transform them into
+            tables we own, with our keys, our indexes, and the shape our queries
+            expect, and that transformed copy is what the app reads.
+          </p>
+          <p>
+            The table we ingest is the read-only <code>feed_scores</code> table,
+            and we transform it into <code>analytics_scores</code>, keyed by
+            <code>(entity_external_id, period)</code>. The transform is easy to
+            write the first time and wrong in several ways once the data is big
+            and changes often. So we start with the obvious version and fix it one
+            problem at a time - and each fix will expose the next.
+          </p>
+          <p>The obvious version reads every row and inserts it on its own:</p>
+
+          <pre><code>
+def import_scores do
+  FeedScore
+  |> Repo.all()
+  |> Enum.each(fn feed_row ->
+    %AnalyticsScore{}
+    |> AnalyticsScore.changeset(%{
+      entity_external_id: feed_row.entity_id,
+      period: feed_row.period,
+      score: feed_row.value
+    })
+    |> Repo.insert!()
+  end)
+end
+          </code></pre>
+
+          <p>
+            <code>Repo.insert!</code> makes one <code>INSERT</code> per row, so
+            ten thousand rows are ten thousand round trips. To send many rows in
+            one statement we use <code>Repo.insert_all</code>:
+          </p>
+
+          <pre><code>
+@batch_size 1_000
+
+def import_scores do
+  FeedScore
+  |> Repo.all()
+  |> Enum.map(fn feed_row ->
+    %{
+      entity_external_id: feed_row.entity_id,
+      period: feed_row.period,
+      score: feed_row.value,
+      inserted_at: {:placeholder, :now},
+      updated_at: {:placeholder, :now}
+    }
+  end)
+  |> Enum.chunk_every(@batch_size)
+  |> Enum.each(fn batch ->
+    Repo.insert_all(AnalyticsScore, batch, placeholders: %{now: DateTime.utc_now()})
+  end)
+end
+          </code></pre>
+
+          <p>
+            We cannot put every row in a single statement. Postgres encodes the
+            number of bind parameters as a 16-bit integer, so one statement holds
+            at most 65535 parameters, and every column of every row is one
+            parameter. With five columns per row that is about 13000 rows, so
+            <code>@batch_size</code> has to stay below that. The
+            <code>{:placeholder, :now}</code> binds the timestamp once instead of
+            once per row, which also saves parameters.
+          </p>
+          <p>
+            That makes a single run fast. It says nothing about the second run -
+            and ingestion always has a second run.
+          </p>
+
+          <h3>Upsert and delete</h3>
+
+          <p>
+            Run the import again and <code>insert_all</code> crashes: the rows
+            already exist, and we have a unique index on
+            <code>(entity_external_id, period)</code>. Pipelines re-run and jobs
+            retry, so the import has to be idempotent. To update instead of
+            failing we add <code>on_conflict</code>:
+          </p>
+
+          <pre><code>
+Repo.insert_all(AnalyticsScore, batch,
+  placeholders: %{now: DateTime.utc_now()},
+  on_conflict: {:replace, [:score, :updated_at]},
+  conflict_target: [:entity_external_id, :period]
+)
+          </code></pre>
+
+          <p>The value of <code>on_conflict</code> depends on who owns the columns:</p>
+          <ul>
+            <li>
+              <code>{:replace, [:score, :updated_at]}</code> - replace only these
+              columns and keep the rest. This is the safe default when the source
+              owns some columns and the app owns others.
+            </li>
+            <li>
+              <code>:replace_all</code> - replace the whole row. Only when the
+              source owns every column.
+            </li>
+            <li>
+              <code>{:replace_all_except, [:id, :inserted_at]}</code> - replace
+              the row but keep identity columns.
+            </li>
+            <li>
+              <code>:nothing</code> - insert if the row is new, otherwise leave it
+              alone.
+            </li>
+          </ul>
+
+          <p>
+            Upsert inserts and updates, but it does not delete. When a row
+            disappears from the source our copy keeps it, and over time the two
+            drift apart. To keep our table a mirror of the source we delete the
+            rows whose key is no longer in the source:
+          </p>
+
+          <pre><code>
+source_present =
+  FeedScore
+  |> from(as: :feed)
+  |> where(
+    [feed: f],
+    f.entity_id == parent_as(:score).entity_external_id and
+      f.period == parent_as(:score).period
+  )
+
+AnalyticsScore
+|> from(as: :score)
+|> where(not exists(source_present))
+|> Repo.delete_all()
+          </code></pre>
+
+          <p>
+            This is an anti-join: for every row in <code>analytics_scores</code>
+            we ask whether a matching row still exists in <code>feed_scores</code>,
+            and delete the ones where none does. Both tables live in the same
+            Postgres, so it is a single query, and it touches only the rows that
+            are actually gone. We run it once, after the upsert pass has finished.
+          </p>
+          <p>
+            The writes are correct now - idempotent, and a true mirror of the
+            source. The way we read is not: every version so far starts by pulling
+            the whole table into memory before it writes a single row.
+          </p>
+
+          <h3>Streaming</h3>
+
+          <p>
+            That read is <code>Repo.all</code>, and it builds a list with every
+            row in it before we touch the first one. On a table this size that is
+            enough to run the node out of memory and take the server down - the
+            earlier versions worked on small data and fell over in production as
+            the table grew. We need to hold only a bounded slice of the table at a
+            time, never all of it.
+          </p>
+          <p>
+            <code>LIMIT</code>/<code>OFFSET</code> caps memory but is the wrong
+            fix, because <code>OFFSET</code> still walks and discards the skipped
+            rows and gets slower the deeper we go. We stream by key instead, and
+            process the rows in bounded batches.
+          </p>
+          <p>
+            Ecto has <code>Repo.stream</code>, but it opens a database cursor and
+            a database cursor needs a transaction, so the whole import runs inside
+            one long transaction. That holds a connection for the entire run,
+            keeps one snapshot open, and commits everything at the end instead of
+            batch by batch. We use the <code>ecto_cursor_based_stream</code>
+            library, which pages with
+            <code>WHERE key &gt; last ORDER BY key LIMIT n</code>. Each page is its
+            own query and its own commit, so a crash keeps the batches already
+            written - and the upserts are idempotent, so we just run it again.
+          </p>
+          <p>We add it to the repo:</p>
+
+          <pre><code>
+defmodule MyApp.Repo do
+  use Ecto.Repo, otp_app: :my_app, adapter: Ecto.Adapters.Postgres
+  use EctoCursorBasedStream
+end
+          </code></pre>
+
+          <p>And the import streams, upserts, and deletes:</p>
+
+          <pre><code>
+@batch_size 1_000
+
+def import_scores do
+  FeedScore
+  |> Repo.cursor_based_stream(cursor_field: :entity_id, max_rows: @batch_size, order: :asc)
+  |> Stream.chunk_every(@batch_size)
+  |> Enum.each(&upsert_batch/1)
+
+  source_present =
+    FeedScore
+    |> from(as: :feed)
+    |> where(
+      [feed: f],
+      f.entity_id == parent_as(:score).entity_external_id and
+        f.period == parent_as(:score).period
+    )
+
+  AnalyticsScore
+  |> from(as: :score)
+  |> where(not exists(source_present))
+  |> Repo.delete_all()
+end
+
+defp upsert_batch(feed_rows) do
+  rows =
+    Enum.map(feed_rows, fn feed_row ->
+      %{
+        entity_external_id: feed_row.entity_id,
+        period: feed_row.period,
+        score: feed_row.value,
+        inserted_at: {:placeholder, :now},
+        updated_at: {:placeholder, :now}
+      }
+    end)
+
+  Repo.insert_all(AnalyticsScore, rows,
+    placeholders: %{now: DateTime.utc_now()},
+    on_conflict: {:replace, [:score, :updated_at]},
+    conflict_target: [:entity_external_id, :period]
+  )
+end
+          </code></pre>
+
+          <p>
+            Now the memory stays bounded by <code>@batch_size</code>, and each
+            page is an index scan that Postgres answers in constant time no matter
+            how deep it is. It also means the import runs over the whole table on
+            every sync - and running that often exposes a cost in the writes that
+            small data hid: every run rewrites rows that did not change.
+          </p>
+
+          <h3>Dead tuples</h3>
+
+          <p>
+            The upsert replaces <code>score</code> and <code>updated_at</code> on
+            every row that already exists, even when the incoming values are
+            identical to what is stored. Postgres never edits a row in place -
+            under MVCC an <code>UPDATE</code> writes a new version of the row and
+            marks the old one dead. That dead tuple sits in the table, and in
+            every index on it, until autovacuum reclaims it.
+          </p>
+          <p>
+            The source refreshes a few times a day and most scores never move, so
+            almost every upsert is a no-op that still rewrites its row. A table of
+            N rows produces close to N dead tuples per run, autovacuum runs
+            constantly, and the table and its indexes bloat.
+          </p>
+          <p>
+            We want to write only the rows that actually changed, and Postgres can
+            decide that for us. <code>ON CONFLICT DO UPDATE</code> takes a
+            <code>WHERE</code>, and the update is skipped when it is false:
+          </p>
+
+          <pre><code>
+ON CONFLICT (entity_external_id, period) DO UPDATE
+SET score = EXCLUDED.score, updated_at = EXCLUDED.updated_at
+WHERE analytics_scores.score IS DISTINCT FROM EXCLUDED.score;
+          </code></pre>
+
+          <p>
+            When the incoming row matches what is already stored, the
+            <code>WHERE</code> is false, no <code>UPDATE</code> runs, and no dead
+            tuple is created. We use <code>IS DISTINCT FROM</code> and not
+            <code>&lt;&gt;</code> so a row that goes to or from <code>NULL</code>
+            still counts as changed.
+          </p>
+          <p>
+            Note what is <em>not</em> in the <code>WHERE</code>.
+            <code>updated_at</code> is set to <code>now</code> on every run, so
+            <code>EXCLUDED.updated_at</code> always differs from the stored value -
+            if it took part in the comparison, every row would look changed and we
+            would rewrite the whole table again. So <code>updated_at</code> goes in the
+            <code>SET</code> but not in the <code>WHERE</code>: it is the timestamp
+            of the last real change, and it only moves when <code>score</code>
+            moves.
+          </p>
+          <p>
+            Now almost every row is untouched on a sync - only the handful whose
+            <code>score</code> actually moved is rewritten - and the anti-join
+            delete still removes the rows that are gone. The table stops churning,
+            and autovacuum has almost nothing to reclaim.
+          </p>
+          <p>
+            The clause does its job, but it is fiddly: one
+            <code>IS DISTINCT FROM</code> per column, repeated in every
+            <code>insert_all</code> in the app.
+          </p>
+
+          <h3>The conflict query builder</h3>
+
+          <p>
+            That repetition is worth removing. We wrap the clause in a small macro
+            that builds the query from a schema and the list of columns to update:
+          </p>
+
+          <pre><code>
+defmodule MyApp.Repo.ConflictQuery do
+  @moduledoc """
+  Builds ON CONFLICT UPDATE queries that skip unchanged rows to avoid dead tuples.
+
+      on_conflict: ConflictQuery.build(AnalyticsScore, [:score, :updated_at],
+        exclude_from_where: [:updated_at])
+
+  generates
+
+      ON CONFLICT (...) DO UPDATE
+      SET score = EXCLUDED.score, updated_at = EXCLUDED.updated_at
+      WHERE score IS DISTINCT FROM EXCLUDED.score
+
+  When no listed field changed, the UPDATE is skipped and no dead tuple is created.
+  Fields in `exclude_from_where` are still SET but do not take part in the change
+  test - use it for `updated_at`, which changes every run by construction.
+  """
+
+  defmacro build(schema, fields, opts \\ []) do
+    exclude_from_where = Keyword.get(opts, :exclude_from_where, [])
+    where_fields = Enum.reject(fields, &(&1 in exclude_from_where))
+
+    where_fragments =
+      where_fields
+      |> Enum.map(fn field ->
+        col = Atom.to_string(field)
+
+        quote do
+          fragment(unquote("? IS DISTINCT FROM EXCLUDED.\"#{col}\""), field(s, unquote(field)))
+        end
+      end)
+      |> Enum.reduce(fn frag, acc -> quote(do: unquote(acc) or unquote(frag)) end)
+
+    set_entries =
+      Enum.map(fields, fn field ->
+        col = Atom.to_string(field)
+        {field, quote(do: fragment(unquote("EXCLUDED.\"#{col}\"")))}
+      end)
+
+    quote do
+      import Ecto.Query
+
+      from(s in unquote(schema),
+        where: ^dynamic([s], unquote(where_fragments)),
+        update: [set: unquote(set_entries)]
+      )
+    end
+  end
+end
+          </code></pre>
+
+          <p>
+            The <code>fields</code> list is the columns to write on conflict, and
+            the same rules as <code>{:replace, ...}</code> apply: leave out the
+            primary key, <code>inserted_at</code>, and the conflict target, and put
+            in the mutable columns the source owns. <code>updated_at</code> goes in
+            <code>fields</code> so it bumps with a real change, and in
+            <code>exclude_from_where</code> so it does not force one.
+          </p>
+          <p>The import uses it in place of <code>{:replace, ...}</code>:</p>
+
+          <pre><code>
+require MyApp.Repo.ConflictQuery
+alias MyApp.Repo.ConflictQuery
+
+@batch_size 1_000
+
+def import_scores do
+  FeedScore
+  |> Repo.cursor_based_stream(cursor_field: :entity_id, max_rows: @batch_size, order: :asc)
+  |> Stream.chunk_every(@batch_size)
+  |> Enum.each(&upsert_batch/1)
+
+  source_present =
+    FeedScore
+    |> from(as: :feed)
+    |> where(
+      [feed: f],
+      f.entity_id == parent_as(:score).entity_external_id and
+        f.period == parent_as(:score).period
+    )
+
+  AnalyticsScore
+  |> from(as: :score)
+  |> where(not exists(source_present))
+  |> Repo.delete_all()
+end
+
+defp upsert_batch(feed_rows) do
+  rows =
+    Enum.map(feed_rows, fn feed_row ->
+      %{
+        entity_external_id: feed_row.entity_id,
+        period: feed_row.period,
+        score: feed_row.value,
+        inserted_at: {:placeholder, :now},
+        updated_at: {:placeholder, :now}
+      }
+    end)
+
+  Repo.insert_all(AnalyticsScore, rows,
+    placeholders: %{now: DateTime.utc_now()},
+    on_conflict: ConflictQuery.build(AnalyticsScore, [:score, :updated_at], exclude_from_where: [:updated_at]),
+    conflict_target: [:entity_external_id, :period]
+  )
+end
+          </code></pre>
+
+          <p>
+            The import now upserts through the builder, so the conditional clause
+            is generated instead of written out by hand - and every other table in
+            the app gets the same dead-tuple-free upsert for one line at the call
+            site.
+          </p>
+          <p>
+            The import is correct now, from the first row to the last. What it
+            still gets wrong is when it runs.
+          </p>
+
+          <h3>Running the import</h3>
+
+          <p>
+            We run our background jobs with <a href="https://github.com/oban-bg/oban">Oban</a>,
+            and our first version was an entry in its cron plugin that polls on a
+            schedule:
+          </p>
+
+          <pre><code>
+# Oban crontab
+{"*/15 * * * *", MyApp.Workers.ScoresPoller}
+          </code></pre>
+
+          <p>
+            Polling has three problems. It is wasteful, because the source
+            refreshes a few times a day and the worker wakes every fifteen minutes
+            and re-scans large tables for nothing. It is racy, because the sync is
+            not atomic and a poll that fires mid-sync transforms a half-loaded
+            table. And it is stale, because there is up to fifteen minutes between
+            the source finishing and the data showing up.
+          </p>
+          <p>
+            Instead the pipeline calls a webhook when it finishes, and the
+            endpoint enqueues the workers:
+          </p>
+
+          <pre><code>
+# router.ex
+post "/webhooks/pipeline", WebhookController, :pipeline_complete
+
+# webhook_controller.ex
+def pipeline_complete(conn, _params) do
+  MyApp.Ingest.enqueue_transform_workers()
+  send_resp(conn, :accepted, "")
+end
+          </code></pre>
+
+          <pre><code>
+defmodule MyApp.Ingest do
+  @transform_workers [
+    MyApp.Workers.EntitiesTransform,
+    MyApp.Workers.ScoresTransform,
+    MyApp.Workers.RankingsTransform,
+    MyApp.Workers.ScoreComparisonRefresh
+  ]
+
+  def enqueue_transform_workers do
+    @transform_workers
+    |> Enum.map(& &1.new(%{}))
+    |> Oban.insert_all()
+  end
+end
+          </code></pre>
+
+          <p>
+            The webhook enqueues several workers at once. They depend on each
+            other - scores reference entities that have to be transformed first -
+            and they run while the sync is still loading the database, which is when
+            we saw periodic latency spikes on the API. To order the workers and
+            keep their load off Postgres we run the queue with concurrency one:
+          </p>
+
+          <pre><code>
+config :my_app, Oban,
+  queues: [
+    ingest: 1,
+    default: 10
+  ]
+          </code></pre>
+
+          <p>
+            With concurrency one the jobs run in the order we enqueued them, so
+            entities land before scores, and only one transform runs at a time.
+          </p>
+
+          <h3>Materialized view</h3>
+
+          <p>
+            Our tables are correct and fresh now, but the read is still slow. The
+            query that powers the comparison page joins
+            <code>analytics_scores</code> to <code>entities</code>,
+            <code>periods</code>, and <code>score_aggregates</code>, and Postgres
+            runs the whole join on every request - the same expensive work,
+            repeated for data that only changes a few times a day.
+          </p>
+          <p>
+            A materialized view closes that gap between how often the data changes
+            and how often we read it. A plain view is only a stored query -
+            Postgres re-runs it on every select, so it saves nothing. A
+            materialized view runs the query once and stores the result as a real
+            table on disk, which we can index; reads then hit those stored rows
+            instead of recomputing the join. The trade-off is that it does not
+            update itself - it holds whatever it had at the last refresh - and
+            here that is exactly what we want, because the data is only new after
+            an import. So we compute it once and refresh it at the end of each
+            run:
+          </p>
+
+          <pre><code>
+CREATE MATERIALIZED VIEW score_comparison AS
+SELECT
+  s.entity_external_id,
+  e.name AS entity_name,
+  p.label AS period_label,
+  s.score,
+  agg.rank
+FROM analytics_scores s
+JOIN entities e   ON e.external_id = s.entity_external_id
+JOIN periods  p   ON p.id = s.period
+JOIN score_aggregates agg ON agg.entity_external_id = s.entity_external_id;
+          </code></pre>
+
+          <p>
+            The same read against the view is an index scan and takes a few
+            milliseconds.
+          </p>
+          <p>
+            The view reads our own tables, never <code>feed_*</code>, and that is
+            deliberate. It is built on our schema and our keys, so the raw source
+            tables could not answer it anyway. More than that, a materialized view
+            depends on the table beneath it: the sync drops and recreates
+            <code>feed_*</code> on every run, which would drop the view along with
+            it, or make the sync fail while the view still depends on it. On our
+            own tables neither happens, and we control when the refresh runs - so
+            we run it as the last worker in the queue, after every transform has
+            finished.
+          </p>
+          <p>
+            A plain <code>REFRESH MATERIALIZED VIEW</code> locks the view for the
+            whole rebuild and blocks reads, and it runs right after the sync, when
+            the database is already busy. To refresh without blocking reads we use
+            <code>CONCURRENTLY</code>, which needs a unique index on the view:
+          </p>
+
+          <pre><code>
+CREATE UNIQUE INDEX score_comparison_unique_idx
+  ON score_comparison (entity_external_id, period_label);
+          </code></pre>
+
+          <pre><code>
+def refresh_score_comparison do
+  Repo.query!("REFRESH MATERIALIZED VIEW CONCURRENTLY score_comparison", [],
+    timeout: to_timeout(minute: 10))
+end
+          </code></pre>
+
+          <p>
+            A concurrent refresh builds the new version next to the old one and
+            swaps them, so reads see the previous data until it is done.
+          </p>
+
+          <h3>The whole pipeline</h3>
+
+          <p>
+            Each step fixed one problem, in the order we hit it:
+          </p>
+          <ul>
+            <li><code>insert_all</code> batching, so an import is a handful of statements instead of a round trip per row</li>
+            <li><code>on_conflict</code>, so a re-run updates instead of crashing on duplicate keys</li>
+            <li>an anti-join delete, so rows that left the source leave our copy too</li>
+            <li>cursor streaming, so memory stays bounded and a large table does not take the node down</li>
+            <li>a conditional upsert, wrapped in a small query builder, so only changed rows are rewritten and we stop producing dead tuples</li>
+            <li>a webhook instead of a poll, so the import runs when the source is ready and not before</li>
+            <li>a serialized Oban queue, so the transforms run in order and keep their load off Postgres</li>
+            <li>a materialized view, refreshed concurrently, so the read is an index scan on data that changes a few times a day</li>
+          </ul>
+          <p>
+            None of it is exotic - it is <code>insert_all</code>, a
+            <code>WHERE</code> clause, a stream, a queue, and a view - but put in
+            the right order it turns an import that falls over in production into
+            one that runs on every sync and stays fast.
+          </p>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>
