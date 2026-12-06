@@ -66,6 +66,18 @@
           <span>08-06-2026</span>
           <h2>How Internal Links to Search Pages Killed My Google Traffic — A Case Study</h2>
 
+          <p>
+            <em><strong>Update (06-12-2026):</strong> I did not mention it
+            when I wrote this post, but I did all of this together with
+            Claude Code. The clickable metadata was its idea of an SEO
+            optimization. The fix below, including robots.txt together with
+            noindex, which do not work together, came from the same sessions.
+            So did the "2-4 weeks" recovery estimate. None of it worked out.
+            My traffic never came back, see
+            <a href="google-traffic-never-recovered.html">the follow-up
+            post</a>.</em>
+          </p>
+
           <h3>TL;DR</h3>
 
           <p>
@@ -81,8 +93,9 @@
             I'm building a legal database with ~25,000 detail pages, each
             containing structured metadata (issuing authority, chairman,
             contracting authority, city, thematic issues). To improve UX and
-            internal linking, I made every metadata field clickable — each one
-            linked to the search page with the appropriate query:
+            internal linking, Claude Code suggested making every metadata
+            field clickable, and I did it — each one linked to the search page
+            with the appropriate query:
           </p>
 
           <pre><code class="html">&lt;!-- Chairman --&gt;
